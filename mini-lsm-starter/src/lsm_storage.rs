@@ -364,23 +364,24 @@ impl LsmStorageInner {
                     }
                     let l0_iter = MergeIterator::create(iters);
 
-                    let mut iters = Vec::with_capacity(state.l0_sstables.len());
-                    // TODO: refactor with functional
-                    for id in state.levels[0].1.iter() {
-                        let table = &state.sstables[id];
+                    let iters = state.levels[0]
+                        .1
+                        .iter()
+                        .filter_map(|id| {
+                            let table = &state.sstables[id];
 
-                        if !key_within(key.raw_ref(), table.first_key(), table.last_key()) {
-                            continue;
-                        }
+                            if !key_within(key.raw_ref(), table.first_key(), table.last_key()) {
+                                None
+                            } else if let Some(ref bloom) = table.bloom
+                                && !bloom.may_contain(farmhash::fingerprint32(key.raw_ref()))
+                            {
+                                None
+                            } else {
+                                Some(table.clone())
+                            }
+                        })
+                        .collect::<Vec<_>>();
 
-                        if let Some(ref bloom) = table.bloom
-                            && !bloom.may_contain(farmhash::fingerprint32(key.raw_ref()))
-                        {
-                            continue;
-                        }
-
-                        iters.push(table.clone());
-                    }
                     let l1_iter = SstConcatIterator::create_and_seek_to_key(iters, key)?;
 
                     let iter = TwoMergeIterator::create(l0_iter, l1_iter)?;
@@ -532,7 +533,7 @@ impl LsmStorageInner {
 
         let mut iters = Vec::with_capacity(snapshot.l0_sstables.len());
         for sst_id in snapshot.l0_sstables.iter() {
-            let table = snapshot.sstables[sst_id].clone();
+            let table = &snapshot.sstables[sst_id];
 
             if !range_overlap(
                 lower,
@@ -545,18 +546,18 @@ impl LsmStorageInner {
 
             let iter = match lower {
                 Bound::Included(key) => {
-                    SsTableIterator::create_and_seek_to_key(table, Key::from_slice(key))?
+                    SsTableIterator::create_and_seek_to_key(table.clone(), Key::from_slice(key))?
                 }
                 Bound::Excluded(key) => {
                     let key = Key::from_slice(key);
-                    let mut iter = SsTableIterator::create_and_seek_to_key(table, key)?;
+                    let mut iter = SsTableIterator::create_and_seek_to_key(table.clone(), key)?;
                     if iter.is_valid() && iter.key() == key {
                         iter.next()?;
                     }
 
                     iter
                 }
-                Bound::Unbounded => SsTableIterator::create_and_seek_to_first(table)?,
+                Bound::Unbounded => SsTableIterator::create_and_seek_to_first(table.clone())?,
             };
             iters.push(Box::new(iter));
         }
