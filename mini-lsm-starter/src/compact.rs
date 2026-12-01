@@ -182,7 +182,45 @@ impl LsmStorageInner {
         match task {
             CompactionTask::Leveled(leveled_compaction_task) => todo!(),
             CompactionTask::Tiered(tiered_compaction_task) => todo!(),
-            CompactionTask::Simple(simple_leveled_compaction_task) => todo!(),
+            CompactionTask::Simple(SimpleLeveledCompactionTask {
+                upper_level,
+                upper_level_sst_ids,
+                lower_level,
+                lower_level_sst_ids,
+                is_lower_level_bottom_level,
+            }) => {
+                let lower_ssts = lower_level_sst_ids
+                    .iter()
+                    .map(|id| snapshot.sstables[id].clone())
+                    .collect();
+                let lower_iter = SstConcatIterator::create_and_seek_to_first(lower_ssts)?;
+
+                if upper_level.is_some() {
+                    let upper_ssts = upper_level_sst_ids
+                        .iter()
+                        .map(|id| snapshot.sstables[id].clone())
+                        .collect();
+
+                    let upper_iter = SstConcatIterator::create_and_seek_to_first(upper_ssts)?;
+                    self.compact_generate_sst_from_iter(
+                        TwoMergeIterator::create(upper_iter, lower_iter)?,
+                        task.compact_to_bottom_level(),
+                    )
+                } else {
+                    let mut upper_iters = Vec::with_capacity(upper_level_sst_ids.len());
+
+                    for id in upper_level_sst_ids {
+                        upper_iters.push(Box::new(SsTableIterator::create_and_seek_to_first(
+                            snapshot.sstables[id].clone(),
+                        )?));
+                    }
+
+                    self.compact_generate_sst_from_iter(
+                        TwoMergeIterator::create(MergeIterator::create(upper_iters), lower_iter)?,
+                        task.compact_to_bottom_level(),
+                    )
+                }
+            }
             CompactionTask::ForceFullCompaction {
                 l0_sstables,
                 l1_sstables,
@@ -262,7 +300,43 @@ impl LsmStorageInner {
     }
 
     fn trigger_compaction(&self) -> Result<()> {
-        unimplemented!()
+        let Some(task) = self
+            .compaction_controller
+            .generate_compaction_task(&self.state.read())
+        else {
+            return Ok(());
+        };
+
+        let new_ssts = self.compact(&task)?;
+        let ids = new_ssts.iter().map(|s| s.sst_id()).collect::<Vec<_>>();
+
+        let removed_ssts = {
+            let _guard = self.state_lock.lock();
+            let mut snapshot = self.state.read().as_ref().clone();
+
+            for sst in new_ssts {
+                assert!(snapshot.sstables.insert(sst.sst_id(), sst).is_none());
+            }
+
+            let (mut snapshot, removed) = self
+                .compaction_controller
+                .apply_compaction_result(&snapshot, &task, &ids, false);
+
+            let mut removed_ssts = Vec::with_capacity(removed.len());
+            for id in removed {
+                removed_ssts.push(snapshot.sstables.remove(&id).unwrap());
+            }
+            *self.state.write() = Arc::new(snapshot);
+
+            removed_ssts
+        };
+
+        for sst in removed_ssts {
+            std::fs::remove_file(self.path_of_sst(sst.sst_id()))?;
+        }
+        self.sync_dir()?;
+
+        Ok(())
     }
 
     pub(crate) fn spawn_compaction_thread(

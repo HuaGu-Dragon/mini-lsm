@@ -364,27 +364,35 @@ impl LsmStorageInner {
                     }
                     let l0_iter = MergeIterator::create(iters);
 
-                    let iters = state.levels[0]
-                        .1
-                        .iter()
-                        .filter_map(|id| {
-                            let table = &state.sstables[id];
+                    let tables = state.levels.iter().map(|level| {
+                        level
+                            .1
+                            .iter()
+                            .filter_map(|id| {
+                                let table = &state.sstables[id];
 
-                            if !key_within(key.raw_ref(), table.first_key(), table.last_key()) {
-                                None
-                            } else if let Some(ref bloom) = table.bloom
-                                && !bloom.may_contain(farmhash::fingerprint32(key.raw_ref()))
-                            {
-                                None
-                            } else {
-                                Some(table.clone())
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                                if !key_within(key.raw_ref(), table.first_key(), table.last_key()) {
+                                    None
+                                } else if let Some(ref bloom) = table.bloom
+                                    && !bloom.may_contain(farmhash::fingerprint32(key.raw_ref()))
+                                {
+                                    None
+                                } else {
+                                    Some(table.clone())
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    });
 
-                    let l1_iter = SstConcatIterator::create_and_seek_to_key(iters, key)?;
+                    let mut levels_iter = Vec::with_capacity(state.levels.len());
+                    for table in tables {
+                        let iter = Box::new(SstConcatIterator::create_and_seek_to_key(table, key)?);
 
-                    let iter = TwoMergeIterator::create(l0_iter, l1_iter)?;
+                        levels_iter.push(iter);
+                    }
+
+                    let levels_iter = MergeIterator::create(levels_iter);
+                    let iter = TwoMergeIterator::create(l0_iter, levels_iter)?;
 
                     if iter.is_valid() && iter.key() == key && !iter.value().is_empty() {
                         Ok(Some(Bytes::copy_from_slice(iter.value())))
@@ -562,45 +570,53 @@ impl LsmStorageInner {
             iters.push(Box::new(iter));
         }
 
-        let l1ssts = snapshot.levels[0]
-            .1
-            .iter()
-            .filter_map(|id| {
-                let table = &snapshot.sstables[id];
+        let levels_ssts = snapshot.levels.iter().map(|level| {
+            level
+                .1
+                .iter()
+                .filter_map(|id| {
+                    let table = &snapshot.sstables[id];
 
-                if range_overlap(
-                    lower,
-                    upper,
-                    table.first_key().as_key_slice(),
-                    table.last_key().as_key_slice(),
-                ) {
-                    Some(table.clone())
-                } else {
-                    None
+                    if range_overlap(
+                        lower,
+                        upper,
+                        table.first_key().as_key_slice(),
+                        table.last_key().as_key_slice(),
+                    ) {
+                        Some(table.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let mut levels_iter = Vec::with_capacity(snapshot.levels.len());
+        for sst in levels_ssts {
+            let sst_iter = Box::new(match lower {
+                Bound::Included(key) => {
+                    SstConcatIterator::create_and_seek_to_key(sst, Key::from_slice(key))?
                 }
-            })
-            .collect::<Vec<_>>();
+                Bound::Excluded(key) => {
+                    let mut iter =
+                        SstConcatIterator::create_and_seek_to_key(sst, Key::from_slice(key))?;
 
-        let l1sst_iter = match lower {
-            Bound::Included(key) => {
-                SstConcatIterator::create_and_seek_to_key(l1ssts, Key::from_slice(key))?
-            }
-            Bound::Excluded(key) => {
-                let mut iter =
-                    SstConcatIterator::create_and_seek_to_key(l1ssts, Key::from_slice(key))?;
+                    if iter.is_valid() && iter.key().raw_ref() == key {
+                        iter.next()?;
+                    }
 
-                if iter.is_valid() && iter.key().raw_ref() == key {
-                    iter.next()?;
+                    iter
                 }
+                Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(sst)?,
+            });
 
-                iter
-            }
-            Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(l1ssts)?,
-        };
+            levels_iter.push(sst_iter);
+        }
 
         let sst_iter = MergeIterator::create(iters);
+        let levels_iter = MergeIterator::create(levels_iter);
         let iter = TwoMergeIterator::create(memtable_iter, sst_iter)?;
-        let iter = TwoMergeIterator::create(iter, l1sst_iter)?;
+        let iter = TwoMergeIterator::create(iter, levels_iter)?;
 
         Ok(FusedIterator::new(LsmIterator::new(
             iter,
