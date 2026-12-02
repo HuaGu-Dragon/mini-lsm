@@ -417,7 +417,7 @@ impl LsmStorageInner {
             guard.memtable.approximate_size()
         };
 
-        if size >= self.options.num_memtable_limit {
+        if size >= self.options.target_sst_size {
             let state_lock_observer = self.state_lock.lock();
             if self.state.read().memtable.approximate_size() >= self.options.num_memtable_limit {
                 self.force_freeze_memtable(&state_lock_observer)?
@@ -435,7 +435,7 @@ impl LsmStorageInner {
             guard.memtable.approximate_size()
         };
 
-        if size >= self.options.num_memtable_limit {
+        if size >= self.options.target_sst_size {
             let state_lock_observer = self.state_lock.lock();
             if self.state.read().memtable.approximate_size() >= self.options.num_memtable_limit {
                 self.force_freeze_memtable(&state_lock_observer)?
