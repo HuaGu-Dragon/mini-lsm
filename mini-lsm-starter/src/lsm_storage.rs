@@ -511,7 +511,13 @@ impl LsmStorageInner {
         let table = snapshot.imm_memtables.pop().unwrap();
         assert_eq!(table.id(), sst.sst_id());
 
-        snapshot.l0_sstables.insert(0, sst.sst_id());
+        if self.compaction_controller.flush_to_l0() {
+            snapshot.l0_sstables.insert(0, sst.sst_id());
+        } else {
+            snapshot
+                .levels
+                .insert(0, (sst.sst_id(), vec![sst.sst_id()]));
+        }
         snapshot.sstables.insert(sst.sst_id(), Arc::new(sst));
 
         *state = Arc::new(snapshot);

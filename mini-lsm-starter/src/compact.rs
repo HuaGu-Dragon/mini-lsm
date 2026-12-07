@@ -181,7 +181,20 @@ impl LsmStorageInner {
         let snapshot = self.state.read().clone();
         match task {
             CompactionTask::Leveled(leveled_compaction_task) => todo!(),
-            CompactionTask::Tiered(tiered_compaction_task) => todo!(),
+            CompactionTask::Tiered(TieredCompactionTask { tiers, .. }) => {
+                let mut tier_iters = Vec::with_capacity(tiers.len());
+                for (_, tier_sst_ids) in tiers {
+                    let ssts = tier_sst_ids
+                        .iter()
+                        .map(|id| snapshot.sstables[id].clone())
+                        .collect();
+                    tier_iters.push(Box::new(SstConcatIterator::create_and_seek_to_first(ssts)?));
+                }
+                self.compact_generate_sst_from_iter(
+                    MergeIterator::create(tier_iters),
+                    task.compact_to_bottom_level(),
+                )
+            }
             CompactionTask::Simple(SimpleLeveledCompactionTask {
                 upper_level,
                 upper_level_sst_ids,
